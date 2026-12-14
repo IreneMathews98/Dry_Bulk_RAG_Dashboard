@@ -12,7 +12,7 @@ import re
 import string
 import threading
 import time
-from difflib import SequenceMatcher
+from difflib import SequenceMatcher, get_close_matches
 from pathlib import Path
 
 import faiss
@@ -22,7 +22,8 @@ import pandas as pd
 from rank_bm25 import BM25Okapi
 from sentence_transformers import CrossEncoder, SentenceTransformer
 
-from rag_system_prompt import RAG_REFUSAL_PHRASE, RAG_SYSTEM_PROMPT, RAG_USER_REMINDER
+from rag_system_prompt import (ARTICLE_SYSTEM_PROMPT, ARTICLE_USER_REMINDER, RAG_REFUSAL_PHRASE,
+                               RAG_SYSTEM_PROMPT, RAG_USER_REMINDER)
 
 SEED = 42
 random.seed(SEED)
@@ -223,9 +224,63 @@ def tokenize(text: str) -> list[str]:
     return [w for w in words if w not in STOPWORDS]
 
 
-def build_bm25_index(chunks_df: pd.DataFrame) -> BM25Okapi:
-    tokenized = [tokenize(t) for t in chunks_df["chunk_text"]]
+def build_bm25_index(tokenized: list[list[str]]) -> BM25Okapi:
     return BM25Okapi(tokenized)
+
+
+# ---------------------------------------------------------------------------
+# Spelling correction against the articles' own vocabulary
+# ---------------------------------------------------------------------------
+# BM25 and the "recent"/"market" question detection need exact words, so
+# misspelled query words are replaced by the closest word the articles use
+# often ("capesise" -> "capesize", "recetly" -> "recently"). The dense search
+# and the LLM cope with typos on their own; they get the corrected query too.
+SPELL_KNOWN_COUNT = 3     # a word in at least this many chunks is taken as correctly spelled
+SPELL_MIN_COUNT = 20      # a replacement must appear in at least this many chunks
+SPELL_CUTOFF = 0.8        # difflib similarity needed to accept a replacement
+
+
+def build_vocab(tokenized: list[list[str]]) -> dict[str, int]:
+    """Number of chunks each word appears in."""
+    counts: dict[str, int] = {}
+    for tokens in tokenized:
+        for w in set(tokens):
+            counts[w] = counts.get(w, 0) + 1
+    return counts
+
+
+def build_spell_index(vocab: dict[str, int]) -> dict[str, list[str]]:
+    """Common alphabetic words grouped by first letter (typos rarely hit the first letter)."""
+    index: dict[str, list[str]] = {}
+    for w, n in vocab.items():
+        if n >= SPELL_MIN_COUNT and w.isalpha() and len(w) >= 3:
+            index.setdefault(w[0], []).append(w)
+    return index
+
+
+def correct_spelling(query: str, vocab: dict[str, int],
+                     index: dict[str, list[str]]) -> tuple[str, list[tuple[str, str]]]:
+    """Return the corrected query and the (original, replacement) pairs."""
+    corrections = []
+
+    def fix(match: re.Match) -> str:
+        word = match.group()
+        low = word.lower()
+        if len(low) < 4 or low in STOPWORDS or vocab.get(low, 0) >= SPELL_KNOWN_COUNT:
+            return word
+        candidates = [w for w in index.get(low[0], ()) if abs(len(w) - len(low)) <= 2]
+        matches = get_close_matches(low, candidates, n=5, cutoff=SPELL_CUTOFF)
+        if not matches:
+            return word
+        # Among (nearly) equally close words, take the most common: "markt" -> "market", not "markit".
+        ratios = {w: SequenceMatcher(None, low, w).ratio() for w in matches}
+        top = max(ratios.values())
+        best = max((w for w in matches if ratios[w] >= top - 0.02), key=lambda w: vocab[w])
+        best = best.capitalize() if word[0].isupper() else best
+        corrections.append((word, best))
+        return best
+
+    return re.sub(r"[A-Za-z]+", fix, query), corrections
 
 
 def bm25_search_chunks(bm25: BM25Okapi, chunks_df: pd.DataFrame, query: str) -> np.ndarray:
@@ -402,8 +457,13 @@ def build_context_block(top_chunks: list[dict]) -> str:
     return "\n\n".join(blocks)
 
 
+class AnswerCancelled(Exception):
+    """Raised when the user stops a question while it is being answered."""
+
+
 def generate_answer(question: str, context_block: str, model: str = OLLAMA_MODEL,
-                    recent: dict | None = None) -> tuple[str, float]:
+                    recent: dict | None = None, cancel: threading.Event | None = None,
+                    system_prompt: str = RAG_SYSTEM_PROMPT, reminder: str = RAG_USER_REMINDER) -> tuple[str, float]:
     note = ""
     if recent is not None:
         note = (f"\n\nNote: this question is about recent developments. 'Recent' means {recent['label']}, "
@@ -412,13 +472,49 @@ def generate_answer(question: str, context_block: str, model: str = OLLAMA_MODEL
             note += (f" There are no newer articles: the latest is from {recent['latest'].strftime('%d %B %Y')}, "
                      f"so describe the market as of then and say so.")
     messages = [
-        {"role": "system", "content": RAG_SYSTEM_PROMPT},
-        {"role": "user", "content": f"Context:\n{context_block}\n\n{RAG_USER_REMINDER}{note}\n\nQuestion: {question}"},
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": f"Context:\n{context_block}\n\n{reminder}{note}\n\nQuestion: {question}"},
     ]
     t0 = time.perf_counter()
-    response = ollama.chat(model=model, messages=messages, options={"num_ctx": 8192, "num_predict": 400})  # hard cap on answer length
+    # Streamed so a stop request can end it between tokens: closing the stream
+    # closes the connection, and Ollama stops generating.
+    stream = ollama.chat(model=model, messages=messages, stream=True,
+                         options={"num_ctx": 8192, "num_predict": 400})  # hard cap on answer length
+    parts = []
+    try:
+        for chunk in stream:
+            if cancel is not None and cancel.is_set():
+                raise AnswerCancelled()
+            parts.append(chunk["message"]["content"])
+    finally:
+        stream.close()
     latency_ms = (time.perf_counter() - t0) * 1000
-    return response["message"]["content"], latency_ms
+    return "".join(parts), latency_ms
+
+
+# ---------------------------------------------------------------------------
+# Single-article view: readable paragraphs, and questions about one article
+# ---------------------------------------------------------------------------
+ARTICLE_MAX_WORDS = 2000    # longer articles: only the paragraphs most relevant to the question go to the LLM
+
+
+def split_paragraphs(text: str, min_words: int = 60) -> list[str]:
+    """The article text has no line breaks; group its sentences into paragraphs of ~60+ words."""
+    text = re.sub(r"(?<=[.!?\"”])\s+Tags(\s+[^\s.!?]+){1,15}\s*$", "", str(text).strip())   # Splash pages end with "Tags <topics>"
+    sentences = re.split(r"(?<=[.!?\"”])\s+(?=[A-Z0-9\"“‘(])", text)
+    paragraphs, current, words = [], [], 0
+    for sentence in sentences:
+        current.append(sentence)
+        words += len(sentence.split())
+        if words >= min_words:
+            paragraphs.append(" ".join(current))
+            current, words = [], 0
+    if current:
+        if paragraphs and words < min_words // 3:
+            paragraphs[-1] += " " + " ".join(current)   # don't end on a one-line scrap
+        else:
+            paragraphs.append(" ".join(current))
+    return paragraphs
 
 
 def extract_citations(answer_text: str) -> list[int]:
@@ -436,6 +532,8 @@ class Engine:
         self.faiss_index: faiss.Index | None = None
         self.chunk_dates: np.ndarray | None = None  # publication date of each chunk's article
         self.chunk_is_market: np.ndarray | None = None  # whether each chunk's article is a market report
+        self.vocab: dict[str, int] = {}                  # word -> number of chunks it appears in
+        self.spell_index: dict[str, list[str]] = {}      # common words by first letter, for corrections
         self.ready = False
         self.status = "not started"
         self._lock = threading.Lock()
@@ -451,7 +549,11 @@ class Engine:
             self.chunks = build_chunks(self.articles, "search_text")
 
             self.status = "building BM25 index"
-            self.bm25 = build_bm25_index(self.chunks)
+            tokenized = [tokenize(t) for t in self.chunks["chunk_text"]]
+            self.bm25 = build_bm25_index(tokenized)
+            self.vocab = build_vocab(tokenized)
+            self.spell_index = build_spell_index(self.vocab)
+            del tokenized
 
             self.status = "loading dense embeddings (reuses cached embeddings if chunk count matches)"
             self.faiss_index = build_or_load_dense_index(self.chunks, cache_prefix="prod")
@@ -509,6 +611,96 @@ class Engine:
             "positions": np.flatnonzero(mask),  # FAISS row positions
         }
 
+    def latest_articles(self, n: int = 12, market_only: bool = False, snippet_words: int = 40) -> list[dict]:
+        """Newest articles first, for the opening page's news list."""
+        df = self.articles[self.articles["is_market"]] if market_only else self.articles
+        df = df.sort_values("date_parsed", ascending=False).head(n)
+        results = []
+        for _, row in df.iterrows():
+            words = str(row["text"]).split()
+            snippet = " ".join(words[:snippet_words]) + (" ..." if len(words) > snippet_words else "")
+            results.append({
+                "article_id": int(row["article_id"]),
+                "title": row["title"], "link": row["link"], "source": row["source"],
+                "date": row["date_parsed"], "snippet": snippet,
+            })
+        return results
+
+    # -- single article ----------------------------------------------------
+    def get_article(self, article_id: int) -> dict | None:
+        if article_id not in self.articles.index:
+            return None
+        row = self.articles.loc[article_id]       # article_id is the row index
+        author = row["author"] if isinstance(row["author"], str) and row["author"].strip() else None
+        return {
+            "article_id": int(article_id),
+            "title": row["title"],
+            "source": row["source"],
+            "author": author,
+            "date": row["date_parsed"],
+            "link": row["link"],
+            "paragraphs": split_paragraphs(row["text"]),
+        }
+
+    def related_articles(self, article_id: int, n_days: int = 3, per_day: int = 8,
+                         snippet_words: int = 28) -> list[dict]:
+        """Articles from the same day and the days before it (the n_days most recent
+        days with articles, up to that date), grouped by day; market reports first."""
+        date = self.articles.at[article_id, "date_parsed"]
+        if pd.isna(date):
+            return []
+        df = self.articles[(self.articles["date_parsed"] <= date) & (self.articles.index != article_id)]
+        days = sorted(df["date_parsed"].dropna().dt.normalize().unique(), reverse=True)[:n_days]
+        groups = []
+        for day in days:
+            on_day = df[df["date_parsed"].dt.normalize() == day].sort_values("is_market", ascending=False).head(per_day)
+            items = []
+            for aid, row in on_day.iterrows():
+                words = str(row["text"]).split()
+                snippet = " ".join(words[:snippet_words]) + (" ..." if len(words) > snippet_words else "")
+                items.append({"article_id": int(aid), "title": row["title"], "source": row["source"],
+                              "snippet": snippet, "is_market": bool(row["is_market"])})
+            gap = (date.normalize() - day).days
+            label = "Same day" if gap == 0 else "Day before" if gap == 1 else "Earlier"
+            groups.append({"date": pd.Timestamp(day), "label": label, "articles": items})
+        return groups
+
+    def answer_article(self, article_id: int, question: str, cancel: threading.Event | None = None) -> dict:
+        """Answer a question from one article's paragraphs (numbered as on its page)."""
+        article = self.get_article(article_id)
+        if article is None:
+            raise KeyError(f"No article {article_id}")
+        numbered = list(enumerate(article["paragraphs"], start=1))
+        total_words = sum(len(p.split()) for _, p in numbered)
+        if total_words > ARTICLE_MAX_WORDS:
+            # Long article: keep the paragraphs the reranker scores highest for this question, in article order.
+            scores = get_rerank_model().predict([(question, p) for _, p in numbered], show_progress_bar=False)
+            keep, words = set(), 0
+            for idx in np.argsort(-scores):
+                n, p = numbered[idx]
+                if words + len(p.split()) > ARTICLE_MAX_WORDS and keep:
+                    continue
+                keep.add(n)
+                words += len(p.split())
+            numbered = [(n, p) for n, p in numbered if n in keep]
+
+        date_str = article["date"].strftime("%d %B %Y") if pd.notna(article["date"]) else "unknown date"
+        context_block = (f"Article: {article['title']} ({article['source']}, published {date_str})\n\n"
+                         + "\n\n".join(f"[{n}] {p}" for n, p in numbered))
+        if cancel is not None and cancel.is_set():
+            raise AnswerCancelled()
+        answer_text, generation_ms = generate_answer(
+            question, context_block, cancel=cancel,
+            system_prompt=ARTICLE_SYSTEM_PROMPT, reminder=ARTICLE_USER_REMINDER)
+        return {
+            "question": question,
+            "answer": answer_text,
+            "cited": extract_citations(answer_text),
+            "n_paragraphs_used": len(numbered),
+            "n_paragraphs": len(article["paragraphs"]),
+            "generation_ms": generation_ms,
+        }
+
     # -- article-level hybrid search (for the "sources" list) --------------
     def search_articles(self, query: str, top_n: int = 8, bm25_k=200, dense_k=200, fused_k=50,
                         recent: dict | None = None) -> list[dict]:
@@ -562,24 +754,35 @@ class Engine:
             })
         return results
 
-    def answer(self, question: str, n_sources: int = 8) -> dict:
-        recent = self.recent_window() if is_recency_query(question) else None
-        search_query = strip_recency_words(question) if recent else question
-        if recent and MARKET_QUESTION_PATTERN.search(question):
+    def answer(self, question: str, n_sources: int = 8, cancel: threading.Event | None = None) -> dict:
+        """Answer a question. Setting `cancel` stops it at the next step (raises AnswerCancelled)."""
+        def check_cancel():
+            if cancel is not None and cancel.is_set():
+                raise AnswerCancelled()
+
+        corrected, corrections = correct_spelling(question, self.vocab, self.spell_index)
+        recent = self.recent_window() if is_recency_query(corrected) else None
+        search_query = strip_recency_words(corrected) if recent else corrected
+        if recent and MARKET_QUESTION_PATTERN.search(corrected):
             mask = recent["mask"] & self.chunk_is_market
             recent = {**recent, "mask": mask, "positions": np.flatnonzero(mask), "market_only": True}
 
         t0 = time.perf_counter()
+        check_cancel()
         top_chunks = self.retrieve_top_chunks(search_query, final_k=5, recent=recent)
+        check_cancel()
         sources = self.search_articles(search_query, top_n=n_sources, recent=recent)
         retrieval_ms = (time.perf_counter() - t0) * 1000
+        check_cancel()
 
         context_block = build_context_block(top_chunks)
-        answer_text, generation_ms = generate_answer(question, context_block, recent=recent)
+        answer_text, generation_ms = generate_answer(corrected, context_block, recent=recent, cancel=cancel)
         cited = extract_citations(answer_text)
 
         return {
             "question": question,
+            "corrected_question": corrected if corrections else None,
+            "corrections": corrections,
             "recent": {k: v for k, v in recent.items() if k not in ("mask", "positions")} if recent else None,
             "answer": answer_text,
             "cited_chunk_numbers": cited,

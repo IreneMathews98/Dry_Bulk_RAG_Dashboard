@@ -1,8 +1,11 @@
-# Dry Bulk Shipping RAG Dashboard
+# Osprey: dry bulk market dashboard + AI assistant
 
-Ask a question about the dry bulk shipping market in plain English and get a short answer grounded in news articles, with numbered citations and links to the source articles.
+A local dashboard for the dry bulk shipping market:
 
-The app is a small Flask web page on top of a retrieval-augmented generation (RAG) pipeline:
+- **Opening page**: interactive charts of Baltic spot timecharter averages and FFA forward prices for Capesize, Panamax and Supramax, with daily, week-on-week and month-on-month % changes, and the latest market news underneath.
+- **Osprey AI**: a ChatGPT-style chat (opened with the **Ask Osprey AI** button). Ask a question in plain English and get a short answer grounded in news articles, with numbered, clickable citations and links to the source articles.
+
+The question answering is a retrieval-augmented generation (RAG) pipeline:
 
 - **Hybrid search** over ~49,000 shipping news articles (BM25 keyword search + dense embeddings with FAISS), merged with Reciprocal Rank Fusion and re-ranked by a cross-encoder.
 - **A local LLM** (`qwen3:4b-instruct` through [Ollama](https://ollama.com)) writes the answer using only the retrieved passages, and cites every claim.
@@ -99,8 +102,55 @@ The citation numbers in the answer are extracted so the page can link each `[n]`
 
 ### 6. Web app (`app.py`)
 
-- The data load and index build start in a background thread when the app starts, so the page opens right away and shows a "Warming up" status (polled from `/status`) until the engine is ready.
-- The page shows the answer, the passages it used, the source articles with links, and retrieval/generation timings.
+| Route | Page |
+|---|---|
+| `/` | Opening dashboard: price charts, latest news, **Ask Osprey AI** button |
+| `/chat` | Osprey AI chat. `?q=...` asks that question straight away; `/ask?q=...` (old links) redirects here |
+| `/article/<id>` | One article in Osprey: its text, a **Show original source** button, a side chat about the article, and links to articles from the same and previous days |
+| `/api/article/<id>/answer?q=...&rid=...` | Answers a question from that article only; returns `{html}` (the rendered `_article_answer.html`), `{cancelled}` or `{error}` |
+| `/api/answer?q=...&n=8&rid=...` | Works out the answer; returns `{html}` (the rendered `_result.html`), `{cancelled}` or `{error}` |
+| `/api/cancel` (POST `rid`) | Stops the question with that request id |
+| `/status` | JSON `{ready, status}` of the search engine, polled while it warms up |
+| `/loading/<frame>.png` | frames of the loading animation, served from `loading/` |
+| `/logo.png` | the site logo, `loading/Ship-logo.png`, trimmed to a square |
+
+**The chat** works like ChatGPT: questions appear on the right, answers on the left. Enter sends (Shift+Enter for a new line), the example questions on an empty chat are clickable, and **New chat** clears the thread. Each answer shows any spelling corrections, the answer with clickable [n] citation chips (they open and highlight that passage), and folded **Sources** and **Passages used** sections. Each question is answered on its own: the chat has no memory of earlier questions, and the thread is not saved when the page is closed.
+
+**Article pages.** News items on the dashboard (and in the "more news" lists) open in Osprey at `/article/<id>`:
+
+- The article text, split into numbered paragraphs (the scraped text has no line breaks, so sentences are grouped into paragraphs of ~60+ words; Splash's trailing "Tags ..." line is removed). **Show original source** opens the publisher's page.
+- **A side chat** (*Ask about this article*) answers from that article only, with its own prompt (`ARTICLE_SYSTEM_PROMPT` in `rag_system_prompt.py`, which shares the terminology section with the main prompt). Citations like [3] point at the article's paragraph numbers; clicking one scrolls to and highlights that paragraph. Articles over 2,000 words send only the paragraphs the cross-encoder ranks most relevant to the question.
+- **More news from the same and previous days**: up to 8 articles from each of the three most recent days with articles up to the article's date, market reports first; each opens the same kind of page.
+
+**While an answer is being worked out**, the chat shows the frames in `loading/` played in numeric order (1, 2, ..., 10, then looping) and a seconds counter in place of the answer, and the send button turns into **Stop**. Users who have "reduce motion" switched on see a still frame.
+
+**Stopping**: Stop (or asking a new question, or leaving the page) sends `/api/cancel`. The engine checks for it between retrieval steps and between generated tokens; the LLM call is streamed, so closing the stream ends the generation in Ollama. The page shows "Stopped" straight away; the server needs at most a few seconds to wind down (it can't interrupt the model while it is still reading the prompt). **Ask again** reruns the question.
+
+### 8. Spelling correction
+
+Misspelled words in a question are replaced by the closest word the articles use often, before searching. This matters for the keyword search (BM25) and for detecting "recent" and "market" questions, which need exact words; the dense search and the LLM cope with typos anyway.
+
+- The vocabulary is built from the article chunks at start-up (the number of chunks each word appears in).
+- A word is left alone if it is short (under 4 letters), a stopword, or appears in at least 3 chunks.
+- Otherwise it is replaced by the most similar word (`difflib`, similarity >= 0.8, same first letter, appearing in at least 20 chunks). Among equally close words, the most common wins, so "markt" becomes "market", not "markit".
+- Examples: *"curent dry bulk markt"* -> *"current dry bulk market"*, *"recetly capesise newbuilding ordres"* -> *"recently capesize newbuilding orders"*, *"panamx"* -> *"panamax"*.
+- The chat shows "Searched for ..." with each correction, so a wrong correction is easy to spot.
+
+Grammar mistakes need no handling: the search works on words and meaning, and the LLM reads the question as written.
+
+The data load and index build start in a background thread when the app starts, so the pages open right away. The price charts are available immediately; the news list and the chat show a "getting ready" status and refresh themselves until the engine is ready.
+
+### 7. Price dashboard (`prices.py`, `templates/home.html`)
+
+`prices.py` builds the price table the same way as `FFA_spot.ipynb`: the spot timecharter averages **C5TC, P4TC and S10TC** from `Freight data.csv`, next to the Baltic Forward Assessments for the matching contracts (**5TC, 4TC, 10TC**: current month, +1 month, +2 months) from the `bfa_*.csv` files. Unlike the notebook it merges outer, so FFA dates after the last spot date are kept. It loads once (under a second) and is cached.
+
+On the page:
+
+- **One tile per vessel class** shows the latest spot level with its daily, week-on-week and month-on-month change (▲ green for rises, ▼ red for falls). Clicking a tile switches the chart and table to that class.
+- **The chart** (plain SVG + JavaScript, no chart library or CDN) shows spot and the three FFA contracts. Choose the time range (1M, 3M, 6M, 1Y, 5Y, All) and the measure: price in $/day, or the daily, week-on-week or month-on-month % change. Hovering shows every series' value at that date (and its three changes in price view). Click legend items to hide or show a series.
+- **The table** under the chart lists the latest value and changes for each series of the selected class.
+- **Changes** compare each series with its own previous trading day, the last value at least 7 days earlier, and the last value at least one calendar month earlier, so holidays and missing days don't distort them.
+- **Latest news** lists the 12 newest market reports (articles mentioning indices, FFAs or rate levels), with a tab for all news.
 
 ---
 
@@ -111,11 +161,19 @@ dry_bulk_rag_dashboard/
 ├── app.py                 # Flask app: routes, background engine start-up, /status endpoint
 ├── rag_engine.py          # data cleaning, chunking, BM25 + FAISS retrieval, RRF, reranking, Ollama call
 ├── rag_system_prompt.py   # system prompt, refusal sentence and the reminder added after the passages
+├── prices.py              # spot + FFA price table for the opening page (same logic as FFA_spot.ipynb)
 ├── requirements.txt
 ├── templates/
-│   └── index.html         # the dashboard page (Jinja2)
+│   ├── home.html          # opening dashboard: price charts, latest news, Ask Osprey AI button
+│   ├── chat.html          # Osprey AI chat
+│   ├── article.html       # one article: text, original-source link, side chat, related news
+│   ├── _article_answer.html  # one answer in an article's side chat
+│   ├── _result.html       # one answer with its sources and passages; rendered by /api/answer
+│   └── _topbar.html       # Osprey logo + name and the page navigation
+├── loading/               # frames 1.png ... 10.png of the sailing-ship loading animation, and Ship-logo.png
 ├── static/
-│   └── style.css
+│   ├── style.css
+│   └── chat.js            # chat behaviour shared by the chat page and the article side chat
 ├── data/                  # input CSVs (not in the repo, see "Data")
 ├── cache/                 # FAISS index + embeddings, built automatically (not in the repo)
 ├── prompt_info/           # reference glossaries the terminology section of the prompt was written from (not in the repo)
@@ -180,6 +238,15 @@ Notes:
 
 When the data changes, the FAISS cache is rebuilt automatically on the next start, because the chunk count no longer matches. You can also delete the `cache/` folder to force a rebuild.
 
+**Price data** for the opening page (licensed Baltic Exchange data, also not included) goes in the same folder:
+
+| File | Required columns |
+|---|---|
+| `Freight data.csv` | `Date` (`MM-DD-YY`), `C5TC`, `P4TC`, `S10TC` |
+| `bfa_cape.csv`, `bfa_panamax.csv`, `bfa_supramax.csv` | `ArchiveDate` (`DD-Mon-YYYY`), `RouteIdentifier` (e.g. `5TC_CCURMON`, `4TC_P+1MON`, `10TC_S+2MON`), `RouteAverage` |
+
+Without these files the opening page still works; it just shows a note in place of the charts.
+
 ---
 
 ## Running the app
@@ -191,8 +258,8 @@ When the data changes, the FAISS cache is rebuilt automatically on the next star
    python app.py
    ```
 
-3. Open **http://127.0.0.1:5000** in your browser.
-4. Type a question, choose how many source articles to show (5–10), and submit.
+3. Open **http://127.0.0.1:5000** in your browser. The opening page shows the price charts and the latest news.
+4. Press **Ask Osprey AI** to open the chat. Type a question (or pick an example), choose how many source articles to show (5–10) and press Enter. Press **Stop** to cancel a question, **New chat** to start over and **Dashboard** to go back.
 
 The first start is slow: the app loads and cleans all articles, builds the BM25 index, builds or loads the FAISS index, and loads the models. Building the embeddings from scratch (no cache) for ~92,000 chunks can take a long time on CPU. Later starts reuse the cache. The page shows the current step while it warms up.
 
@@ -257,7 +324,7 @@ For these questions:
 
 ## FFA vs spot notebook
 
-`FFA_spot.ipynb` is a separate analysis, not used by the app. It combines Baltic Forward Assessment (BFA) data for Capesize (5TC), Panamax (4TC) and Supramax (10TC) contracts with the spot timecharter averages (C5TC, P4TC, S10TC). It writes a daily table to `FFA_with_Spot.csv`: spot vs current-month, +1 month and +2 month forward prices, from 2010 onward.
+`FFA_spot.ipynb` is the analysis the opening page's charts are based on (`prices.py` repeats its logic, so the app doesn't need the notebook or its output). It combines Baltic Forward Assessment (BFA) data for Capesize (5TC), Panamax (4TC) and Supramax (10TC) contracts with the spot timecharter averages (C5TC, P4TC, S10TC). It writes a daily table to `FFA_with_Spot.csv`: spot vs current-month, +1 month and +2 month forward prices, from 2010 onward.
 
 It expects `data/bfa_cape.csv`, `data/bfa_panamax.csv`, `data/bfa_supramax.csv` and `data/Freight data.csv`. These are licensed Baltic Exchange data and are not included.
 
