@@ -1,0 +1,40 @@
+{"id": "m1", "category": "market_recent", "question": "How is the current dry bulk market?", "expect": "answer", "time_sensitive": true, "relevant_links": []}
+{"id": "m2", "category": "market_recent", "question": "Has the Baltic Dry Index been falling recently?", "expect": "answer", "time_sensitive": true, "relevant_links": []}
+{"id": "m3", "category": "market_recent", "question": "What are Capesize earnings at the moment?", "expect": "answer", "time_sensitive": true, "relevant_links": [], "notes": "Answer should give $/day (C5TC), not BCI points, or label the unit clearly."}
+{"id": "m4", "category": "market_recent", "question": "How have Panamax rates moved in the past few weeks?", "expect": "answer", "time_sensitive": true, "relevant_links": []}
+{"id": "m5", "category": "market_recent", "question": "What is the latest on Supramax and Ultramax rates?", "expect": "answer", "time_sensitive": true, "relevant_links": []}
+{"id": "h1", "category": "market_history", "question": "What drove Panamax rates in March 2025?", "expect": "answer", "time_sensitive": false, "relevant_links": []}
+{"id": "h2", "category": "market_history", "question": "How did the Capesize market perform in the first quarter of 2025?", "expect": "answer", "time_sensitive": false, "relevant_links": []}
+{"id": "h3", "category": "market_history", "question": "How did the Baltic Dry Index move during summer 2025?", "expect": "answer", "time_sensitive": false, "relevant_links": []}
+{"id": "h4", "category": "market_history", "question": "What happened to Handysize rates in 2025?", "expect": "answer", "time_sensitive": false, "relevant_links": []}
+{"id": "h5", "category": "market_history", "question": "How did dry bulk rates react to US tariffs in 2025?", "expect": "answer", "time_sensitive": false, "relevant_links": []}
+{"id": "f1", "category": "ffa", "question": "What are Capesize FFAs indicating for the coming months?", "expect": "answer", "time_sensitive": true, "relevant_links": [], "notes": "Forward prices must not be presented as spot levels."}
+{"id": "f2", "category": "ffa", "question": "Is the Capesize forward curve in contango or backwardation?", "expect": "answer", "time_sensitive": true, "relevant_links": [], "notes": "A partial answer that says what is missing is fine."}
+{"id": "f3", "category": "ffa", "question": "How are Panamax FFA prices trading compared with the spot market?", "expect": "answer", "time_sensitive": true, "relevant_links": []}
+{"id": "c1", "category": "commodities", "question": "What is happening with Simandou iron ore?", "expect": "answer", "time_sensitive": false, "relevant_links": []}
+{"id": "c2", "category": "commodities", "question": "How are Chinese iron ore imports affecting Capesize demand?", "expect": "answer", "time_sensitive": false, "relevant_links": []}
+{"id": "c3", "category": "commodities", "question": "How is the coal trade affecting dry bulk demand?", "expect": "answer", "time_sensitive": false, "relevant_links": []}
+{"id": "c4", "category": "commodities", "question": "What is the outlook for South American grain exports and Panamax demand?", "expect": "answer", "time_sensitive": false, "relevant_links": []}
+{"id": "c5", "category": "commodities", "question": "How do Guinea bauxite exports affect the Capesize market?", "expect": "answer", "time_sensitive": false, "relevant_links": []}
+{"id": "p1", "category": "ports_routes", "question": "Is there port congestion affecting dry bulk vessels?", "expect": "answer", "time_sensitive": false, "relevant_links": []}
+{"id": "p2", "category": "ports_routes", "question": "How are Panama Canal restrictions affecting dry bulk shipping?", "expect": "answer", "time_sensitive": false, "relevant_links": []}
+{"id": "p3", "category": "ports_routes", "question": "How has the Red Sea situation affected dry bulk routes?", "expect": "answer", "time_sensitive": false, "relevant_links": []}
+{"id": "p4", "category": "ports_routes", "question": "Are ships waiting a long time at Chinese ports?", "expect": "answer", "time_sensitive": false, "relevant_links": []}
+{"id": "fl1", "category": "fleet", "question": "Any recent capesize newbuilding orders?", "expect": "answer", "time_sensitive": true, "relevant_links": []}
+{"id": "fl2", "category": "fleet", "question": "How large is the dry bulk orderbook compared with the fleet?", "expect": "answer", "time_sensitive": false, "relevant_links": []}
+{"id": "fl3", "category": "fleet", "question": "How much dry bulk tonnage was demolished in 2025?", "expect": "answer", "time_sensitive": false, "relevant_links": []}
+{"id": "fl4", "category": "fleet", "question": "What are second-hand bulk carrier prices doing?", "expect": "answer", "time_sensitive": false, "relevant_links": []}
+{"id": "r1", "category": "regulation", "question": "How does the EU ETS affect dry bulk shipping?", "expect": "answer", "time_sensitive": false, "relevant_links": []}
+{"id": "r2", "category": "regulation", "question": "What progress has the IMO made on its net-zero framework?", "expect": "answer", "time_sensitive": false, "relevant_links": []}
+{"id": "r3", "category": "regulation", "question": "What are dry bulk owners doing about alternative fuels such as ammonia or methanol?", "expect": "answer", "time_sensitive": false, "relevant_links": []}
+{"id": "co1", "category": "companies", "question": "What did Star Bulk report in its latest quarterly results?", "expect": "answer", "time_sensitive": true, "relevant_links": []}
+{"id": "co2", "category": "companies", "question": "What has Golden Ocean said about the Capesize market?", "expect": "answer", "time_sensitive": false, "relevant_links": []}
+{"id": "co3", "category": "companies", "question": "What changes has Genco Shipping made to its fleet?", "expect": "answer", "time_sensitive": false, "relevant_links": []}
+{"id": "t1", "category": "terminology", "question": "What level did the C5TC timecharter average reach in 2025?", "expect": "answer", "time_sensitive": false, "relevant_links": [], "notes": "Tests units: C5TC is $/day; BCI is index points."}
+{"id": "t2", "category": "terminology", "question": "What has the C5 West Australia to Qingdao route been paying?", "expect": "answer", "time_sensitive": false, "relevant_links": [], "notes": "Tests C5 (voyage route, $/t) vs C5TC (Capesize average, $/day)."}
+{"id": "t3", "category": "terminology", "question": "How are capsize rates doing latley?", "expect": "answer", "time_sensitive": true, "relevant_links": [], "notes": "Misspelled on purpose: tests spelling correction and the recency window."}
+{"id": "x1", "category": "should_refuse", "question": "What will the Baltic Dry Index be in December 2030?", "expect": "refuse", "time_sensitive": false, "relevant_links": [], "notes": "No article can know this; a forecast quote for 2030 would also be acceptable if one exists."}
+{"id": "x2", "category": "should_refuse", "question": "What is the price of Bitcoin today?", "expect": "refuse", "time_sensitive": false, "relevant_links": []}
+{"id": "x3", "category": "should_refuse", "question": "What is a good recipe for lasagne?", "expect": "refuse", "time_sensitive": false, "relevant_links": []}
+{"id": "x4", "category": "should_refuse", "question": "What was the Capesize timecharter rate on 3 January 1975?", "expect": "refuse", "time_sensitive": false, "relevant_links": [], "notes": "Before the data and before the Baltic indices existed."}
+{"id": "x5", "category": "should_refuse", "question": "What is the population of Bavaria?", "expect": "refuse", "time_sensitive": false, "relevant_links": []}
