@@ -32,6 +32,7 @@ Example questions:
 - [Configuration](#configuration)
 - [The system prompt](#the-system-prompt)
 - [How "recent" questions are handled](#how-recent-questions-are-handled)
+- [Evaluation](#evaluation)
 - [FFA vs spot notebook](#ffa-vs-spot-notebook)
 - [Performance](#performance)
 - [Limitations](#limitations)
@@ -177,6 +178,15 @@ dry_bulk_rag_dashboard/
 ├── data/                  # input CSVs (not in the repo, see "Data")
 ├── cache/                 # FAISS index + embeddings, built automatically (not in the repo)
 ├── prompt_info/           # reference glossaries the terminology section of the prompt was written from (not in the repo)
+├── eval/
+│   ├── questions.jsonl    # 40 test questions by category, with the articles that answer them (once labelled)
+│   ├── label.py           # interactive labelling of relevant articles per question
+│   ├── run_eval.py        # runs the questions through the engine and scores them
+│   ├── metrics.py         # scoring: retrieval hit/MRR/recall, refusals, citations, invented figures
+│   ├── report.py          # writes the Markdown report
+│   ├── test_eval.py       # tests for the harness (no data or models needed)
+│   ├── report.md          # report of the latest run
+│   └── results/           # raw answers and scores per run (not in the repo)
 ├── FFA_spot.ipynb         # side analysis: FFA forward prices vs spot timecharter averages
 └── FFA_with_Spot.csv      # output of that notebook (not in the repo)
 ```
@@ -319,6 +329,64 @@ For these questions:
 3. **Words like "current" and "lately" are removed** from the search query, since the date window already handles them.
 4. **If the question is about the market** (it mentions *market, rates, index, earnings, freight*), only market reports in the window are searched, so company news that happens to say "dry bulk market" doesn't crowd them out.
 5. The page states which months were searched, how many articles and market reports they contained, and, if the data is behind, the date of the newest article. The LLM is told the same, so it describes the market "as of" that date.
+
+---
+
+## Evaluation
+
+`eval/` measures how well the app answers, so a change (prompt, model, chunk size, retrieval settings) can be shown to help instead of looking like it helps on a few hand-picked questions.
+
+### The question set
+
+`eval/questions.jsonl` holds 40 questions in 11 categories: recent market, market history, FFAs, commodities, ports and routes, fleet, regulation, companies, terminology traps (units, `C5` vs `C5TC`, a misspelled question) and 5 questions the app **should refuse** (no article can answer them). Each line looks like:
+
+```json
+{"id": "h1", "category": "market_history", "question": "What drove Panamax rates in March 2025?",
+ "expect": "answer", "time_sensitive": false, "relevant_links": ["https://..."]}
+```
+
+`relevant_links` lists the articles a good answer could be written from. They are stored by link, so they survive index rebuilds.
+
+### What is measured
+
+| Group | Metric | Needs labels |
+|---|---|---|
+| Retrieval | relevant article among the 5 passages (hit@5), MRR, recall; same for the Sources list | yes |
+| Refusals | refuses when it should; doesn't refuse when it shouldn't | no |
+| Citations | every `[n]` points to a real passage; every sentence with a figure has a citation | no |
+| Invented figures | every number ≥ 10 in the answer appears in a passage, its date, or the question | no |
+| Format | answer within 150 words | no |
+| Support (optional) | a judge model says whether each cited sentence is supported by the passages it cites | no |
+| Speed | retrieval and generation time (median, 90th percentile) | no |
+
+The invented-figures check is a cheap, deterministic stand-in for a faithfulness check: a 4B model's most harmful error is a wrong number. It also flags reformatted numbers ("20k" for "20,000"), so review its hits by hand.
+
+### Running it
+
+```bash
+# once: label the relevant articles for each question (search only, no LLM)
+python eval/label.py
+
+# retrieval only: a few minutes, good for tuning search settings
+python eval/run_eval.py --retrieval-only
+
+# full run: retrieval + answers, ~15 minutes for 40 questions on a GTX 1650
+python eval/run_eval.py
+
+# compare with an earlier run
+python eval/run_eval.py --compare eval/results/<earlier run>/summary.json
+
+# subsets, and an optional judge model for citation support
+python eval/run_eval.py --category ffa
+python eval/run_eval.py --ids m1,h1,x2 --judge qwen3:4b-instruct
+```
+
+Each run writes `eval/results/<timestamp>/` (answers, scores, `summary.json`, `report.md`) and copies the report to `eval/report.md`. The report records the git commit, the models, a hash of the system prompt and the data size, so two runs can be compared fairly. Don't run it while the app is open: both load the same models and compete for Ollama.
+
+Notes:
+
+- Questions marked `time_sensitive` ("current", "recent") depend on the newest data, and their labels go stale when new articles are added. Compare them only between runs on the same data, and relabel them after a data refresh (`python eval/label.py --ids m1,m2,... `).
+- Run `python eval/test_eval.py` after changing the harness; it needs no data or models.
 
 ---
 

@@ -15,6 +15,9 @@ FFA_with_Spot.csv
 # Third-party reference PDFs used to write the prompt glossary
 prompt_info/
 
+# Evaluation runs (raw answers quote article text); eval/report.md, the latest summary, is tracked
+eval/results/
+
 # Editor / OS
 .vscode/
 .idea/
