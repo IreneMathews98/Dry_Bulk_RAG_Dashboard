@@ -7,6 +7,8 @@ the grounded answer. All models/data load lazily and once (module-level
 singletons), so the first request after startup is slow (loading models /
 building indexes) and every request after that is fast.
 """
+import hashlib
+import json
 import random
 import re
 import string
@@ -333,24 +335,98 @@ def embed_texts(texts: list[str], is_query: bool = False, batch_size: int = 64) 
     return embeddings.astype("float32")
 
 
-def build_or_load_dense_index(chunks_df: pd.DataFrame, cache_prefix: str, force_rebuild: bool = False):
+def chunk_fingerprints(texts) -> np.ndarray:
+    """A 64-bit fingerprint of each chunk's text: the same text always gets the same number."""
+    return np.fromiter(
+        (int.from_bytes(hashlib.blake2b(t.encode("utf-8"), digest_size=8).digest(), "little") for t in texts),
+        dtype=np.uint64, count=len(texts),
+    )
+
+
+def build_or_load_dense_index(chunks_df: pd.DataFrame, cache_prefix: str, force_rebuild: bool = False,
+                              progress=None):
+    """Load the FAISS index from cache/, embedding only chunks whose text isn't cached yet.
+
+    Next to the embeddings, cache/ keeps a fingerprint of each chunk's text. After a scrape,
+    every chunk whose text was embedded before reuses its saved vector, wherever it now sits
+    in the table, and only new or changed chunks go through the embedding model. The index is
+    rebuilt from the reused + new vectors, which takes seconds.
+
+    `progress(done, total)` is called while new chunks are embedded (used for the app's status line).
+    """
     emb_path = CACHE_DIR / f"{cache_prefix}_embeddings.npy"
     index_path = CACHE_DIR / f"{cache_prefix}_faiss.index"
+    fp_path = CACHE_DIR / f"{cache_prefix}_fingerprints.npy"
+    meta_path = CACHE_DIR / f"{cache_prefix}_embeddings.json"
 
+    texts = chunks_df["chunk_text"].tolist()
+    fingerprints = chunk_fingerprints(texts)
+
+    old_emb = old_fp = None
     if not force_rebuild and emb_path.exists() and index_path.exists():
-        index = faiss.read_index(str(index_path))
-        if index.ntotal == len(chunks_df):
-            return index
-        print(
-            f"WARNING: cached index has {index.ntotal} vectors but current "
-            f"data has {len(chunks_df)} chunks -- rebuilding."
-        )
+        meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
+        if meta.get("model", EMBED_MODEL_NAME) != EMBED_MODEL_NAME:
+            print(f"Embedding model changed ({meta['model']} -> {EMBED_MODEL_NAME}): embedding all chunks again.")
+        elif fp_path.exists():
+            old_fp = np.load(fp_path)
+            if np.array_equal(old_fp, fingerprints):
+                return faiss.read_index(str(index_path))          # nothing changed
+            old_emb = np.load(emb_path, mmap_mode="r")
+            if len(old_emb) != len(old_fp):                      # inconsistent cache: start over
+                print("Cached embeddings and fingerprints don't match: embedding all chunks again.")
+                old_emb = old_fp = None
+        else:
+            # Cache from before fingerprints were stored: trust it if the chunk count matches
+            # (the previous behaviour) and record fingerprints so the next change is incremental.
+            index = faiss.read_index(str(index_path))
+            if index.ntotal == len(chunks_df):
+                np.save(fp_path, fingerprints)
+                meta_path.write_text(json.dumps({"model": EMBED_MODEL_NAME, "chunks": len(texts)}),
+                                     encoding="utf-8")
+                return index
+            print(f"Cached index has {index.ntotal:,} vectors but the data has {len(chunks_df):,} chunks, "
+                  f"and it predates chunk fingerprints: embedding all chunks once.")
 
-    embeddings = embed_texts(chunks_df["chunk_text"].tolist(), is_query=False)
-    index = faiss.IndexFlatIP(embeddings.shape[1])
+    # Which rows can reuse a cached vector?
+    position_of = {}
+    if old_fp is not None:
+        for pos, fp in enumerate(old_fp.tolist()):
+            position_of.setdefault(fp, pos)
+    reuse = np.array([position_of.get(fp, -1) for fp in fingerprints.tolist()], dtype=np.int64)
+    new_rows = np.flatnonzero(reuse < 0)
+
+    dim = get_embed_model().get_sentence_embedding_dimension()
+    embeddings = np.empty((len(texts), dim), dtype="float32")
+    if len(new_rows) < len(texts):
+        kept = np.flatnonzero(reuse >= 0)
+        embeddings[kept] = old_emb[reuse[kept]]
+    print(f"Dense index: reusing {len(texts) - len(new_rows):,} cached embeddings, "
+          f"embedding {len(new_rows):,} new chunks.")
+
+    # Embed new chunks in blocks so progress can be reported (the model batches inside each block).
+    block = 1024
+    started = time.perf_counter()
+    for i in range(0, len(new_rows), block):
+        rows = new_rows[i:i + block]
+        embeddings[rows] = embed_texts([texts[r] for r in rows], is_query=False)
+        done = min(i + block, len(new_rows))
+        rate = done / max(time.perf_counter() - started, 1e-6)
+        print(f"  embedded {done:,}/{len(new_rows):,} chunks  (~{(len(new_rows) - done) / rate / 60:.0f} min left)",
+              flush=True)
+        if progress:
+            progress(done, len(new_rows))
+    del old_emb  # release the memory-mapped file before overwriting it (Windows locks open files)
+
+    index = faiss.IndexFlatIP(dim)
     index.add(embeddings)
-    np.save(emb_path, embeddings)
-    faiss.write_index(index, str(index_path))
+    # Write to temporary names first, so an interrupted run never leaves a half-written cache.
+    tmp_emb, tmp_index, tmp_fp = (p.with_name(p.stem + ".tmp" + p.suffix) for p in (emb_path, index_path, fp_path))
+    np.save(tmp_emb, embeddings)
+    faiss.write_index(index, str(tmp_index))
+    np.save(tmp_fp, fingerprints)
+    for tmp, final in ((tmp_emb, emb_path), (tmp_index, index_path), (tmp_fp, fp_path)):
+        tmp.replace(final)
+    meta_path.write_text(json.dumps({"model": EMBED_MODEL_NAME, "chunks": len(texts)}), encoding="utf-8")
     return index
 
 
@@ -555,8 +631,13 @@ class Engine:
             self.spell_index = build_spell_index(self.vocab)
             del tokenized
 
-            self.status = "loading dense embeddings (reuses cached embeddings if chunk count matches)"
-            self.faiss_index = build_or_load_dense_index(self.chunks, cache_prefix="prod")
+            self.status = "loading dense embeddings (only new chunks are embedded)"
+
+            def embedding_progress(done, total):
+                self.status = f"embedding new chunks: {done:,} of {total:,}"
+
+            self.faiss_index = build_or_load_dense_index(self.chunks, cache_prefix="prod",
+                                                         progress=embedding_progress)
 
             by_article = self.articles.set_index("article_id")
             self.chunk_dates = by_article["date_parsed"].reindex(self.chunks["article_id"]).to_numpy()
