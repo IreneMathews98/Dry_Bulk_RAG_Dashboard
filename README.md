@@ -75,7 +75,7 @@ Each article (`title + ". " + text`) is split into overlapping chunks of 200 wor
 | Keyword | `rank_bm25.BM25Okapi` | lower-cased alphanumeric tokens, stopwords removed |
 | Dense | `BAAI/bge-small-en-v1.5` + `faiss.IndexFlatIP` | normalised embeddings (cosine similarity); queries get the BGE query prefix |
 
-The FAISS index and embeddings are saved to `cache/prod_faiss.index` and `cache/prod_embeddings.npy`. On the next start they are reused if the number of chunks hasn't changed, and rebuilt automatically if it has.
+The FAISS index and embeddings are saved to `cache/prod_faiss.index` and `cache/prod_embeddings.npy`, together with a fingerprint of each chunk's text (`cache/prod_fingerprints.npy`). On the next start, every chunk whose text was embedded before reuses its saved vector and only new or changed chunks are embedded, so adding a scrape costs seconds instead of re-embedding all ~90,000 chunks (which takes a long time on a CPU). Progress is printed in the terminal and shown on the app's loading screen.
 
 ### 4. Retrieval
 
@@ -236,7 +236,7 @@ Notes:
 - `author` may be empty.
 - To use different sources, edit `load_sources()` and `parse_dates()` in `rag_engine.py`.
 
-When the data changes, the FAISS cache is rebuilt automatically on the next start, because the chunk count no longer matches. You can also delete the `cache/` folder to force a rebuild.
+When the data changes, the next start embeds only the new chunks and rebuilds the FAISS index from the cached and new vectors. You can also delete the `cache/` folder to force a full rebuild. (A cache made before fingerprints were added is embedded once in full if its chunk count doesn't match the data; after that, updates are incremental.)
 
 **Price data** for the opening page (licensed Baltic Exchange data, also not included) goes in the same folder:
 
@@ -274,7 +274,7 @@ All settings are constants at the top of `rag_engine.py`:
 | Setting | Default | What it does |
 |---|---|---|
 | `OLLAMA_MODEL` | `qwen3:4b-instruct` | Ollama model used for answers. Use a non-thinking/instruct model: the plain `qwen3:4b` "thinks" first and was ~15× slower in testing. |
-| `EMBED_MODEL_NAME` | `BAAI/bge-small-en-v1.5` | Dense embedding model. Changing it requires deleting `cache/`. |
+| `EMBED_MODEL_NAME` | `BAAI/bge-small-en-v1.5` | Dense embedding model. Changing it re-embeds all chunks automatically on the next start. |
 | `RERANK_MODEL_NAME` | `cross-encoder/ms-marco-MiniLM-L-6-v2` | Cross-encoder used for re-ranking. |
 | `RECENT_MIN_ARTICLES` | `20` | Minimum number of articles in the "recent" window. |
 | `RECENT_MIN_MARKET_ARTICLES` | `30` | Minimum number of market reports in the "recent" window. |
